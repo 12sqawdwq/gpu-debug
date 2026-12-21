@@ -64,7 +64,8 @@ ENV_KEEP = re.compile(r"^(AMD_|RADV_|MESA_|GALLIUM_|LIBGL_|__EGL|EGL_|WAYLAND_DI
 
 # ---------------------------------------------------------------- kernel log parsing
 R_FAULT = re.compile(r"\[(gfxhub|mmhub)\] page fault \(src_id:(\d+) ring:(\d+) vmid:(\d+) pasid:(\d+)\)")
-R_PROC = re.compile(r"Process (.+?) pid (\d+) thread (.+?) pid (\d+)")
+# Fault: "Process X pid N thread Y pid M"; ring timeout: "Process information: process X pid N thread Y pid M".
+R_PROC = re.compile(r"Process (?:information: process )?(.+?) pid (\d+) thread (.+?) pid (\d+)")
 R_ADDR = re.compile(r"in page starting at address 0x([0-9a-fA-F]+) from client (0x[0-9a-fA-F]+) \((\w+)\)")
 R_STATUS = re.compile(r"PROTECTION_FAULT_STATUS:\s*(0x[0-9a-fA-F]+)")
 R_CLIENT = re.compile(r"Faulty UTCL2 client ID: (.+)$")
@@ -338,6 +339,8 @@ class Incident:
             "pkgs": run(["pacman", "-Q", "mesa", "vulkan-radeon", "libdrm", "linux-firmware-amdgpu",
                          "hyprland", "niri", "aquamarine", "xorg-xwayland"]).decode(errors="replace").splitlines(),
             "trace_events": self.tracer.enabled,
+            # fault ts (kmsg, local_clock) vs trace ts are only comparable with the "local" clock
+            "trace_clock": rd(os.path.join(self.tracer.dir, "trace_clock")).strip(),
             "trace_buf_kb_per_cpu": TRACE_BUF_KB,
             "pm": {k: rd(os.path.join(find_drm_dev(), k)).strip()
                    for k in ("power_dpm_force_performance_level", "current_link_speed", "current_link_width")},
@@ -477,8 +480,8 @@ def parse_trace(path):
             if not m:
                 continue
             ts = float(m.group("ts"))
-            first_ts = ts if first_ts is None else first_ts
-            last_ts = ts
+            first_ts = ts if first_ts is None else min(first_ts, ts)
+            last_ts = ts if last_ts is None else max(last_ts, ts)
             ev = m.group("ev")
             stats[ev] = stats.get(ev, 0) + 1
             a = m.group("args")
@@ -497,7 +500,81 @@ def parse_trace(path):
                 if s and e:
                     maps.append((ts, ev, tgid, m.group("comm"), int(s.group(1), 16) & HOLE_MASK_PAGES,
                                  int(e.group(1), 16) & HOLE_MASK_PAGES, "-"))
+    # Per-CPU buffers are merged by ts on output, but don't rely on it: correlate() needs time order.
+    maps.sort(key=lambda m: m[0])   # stable: equal timestamps keep file order
     return maps, stats, first_ts, last_ts
+
+
+def correlate(faults, maps):
+    """Classify every fault page against the faulting process's *own* VM events.
+
+    Each process has its own GPU VM, so pages are grouped by faulting pid (tgid) and
+    only that pid's map/unmap/update events count. Only events recorded at or before
+    the page's first fault are used: the trace is frozen after the fault is detected,
+    so later events (teardown, remaps) must not change the verdict.
+    """
+    out = []
+    by_proc = {}
+    no_pid = 0
+    for f in faults:
+        if "addr" not in f:
+            continue
+        if not f.get("pid"):
+            no_pid += 1
+            continue
+        page = (f["addr"] >> 12) & HOLE_MASK_PAGES
+        pages = by_proc.setdefault((f["pid"], f.get("process")), {})
+        pages[page] = min(pages.get(page, f["ts"]), f["ts"])
+    any_verdict = False
+    for (pid, proc), pages in sorted(by_proc.items(), key=lambda kv: kv[0][0]):
+        own = [m for m in maps if m[2] == pid]
+        first_fault = min(pages.values())
+        late = sum(1 for m in own if m[0] > first_fault)
+        out.append("process %s pid %d: %d fault page(s), %d own VM event(s) in trace (%d after first fault, ignored)"
+                   % (proc, pid, len(pages), len(own), late))
+        if not own:
+            out.append("  no map/unmap events of this process in trace -> mapping is older than the window,")
+            out.append("  or tracepoints missing (check trace_events in meta.json). Consider a larger PROBE_TRACE_KB.")
+            continue
+        any_verdict = True
+        groups = {}   # (category, event or None) -> [(page, fault_ts, dist)]
+        for page, fts in sorted(pages.items()):
+            before = [m for m in own if m[0] <= fts]
+            hits = [m for m in before if m[4] <= page <= m[5]]
+            if hits:
+                lastev = hits[-1]   # trace is in time order
+                cat = "UNMAPPED" if lastev[1] == "amdgpu_vm_bo_unmap" else "MAPPED"
+                groups.setdefault((cat, lastev), []).append((page, fts, None))
+            elif before:
+                near = min(before, key=lambda m: min(abs(page - m[4]), abs(page - m[5])))
+                dist = min(abs(page - near[4]), abs(page - near[5]))
+                groups.setdefault(("NEVER", near), []).append((page, fts, dist))
+            else:
+                groups.setdefault(("NEVER", None), []).append((page, fts, None))
+        order = {"UNMAPPED": 0, "MAPPED": 1, "NEVER": 2}
+        for (cat, e), v in sorted(groups.items(), key=lambda kv: (order[kv[0][0]], kv[0][1] or ())):
+            t = min(x[1] for x in v)
+            if cat == "UNMAPPED":
+                txt = "UNMAPPED %.3fs before fault  [bo=%s pages 0x%x-0x%x]" % (t - e[0], e[6], e[4], e[5])
+            elif cat == "MAPPED":
+                txt = "still MAPPED at fault  [last %s %.3fs before, pages 0x%x-0x%x]" % (e[1], t - e[0], e[4], e[5])
+            elif e is None:
+                txt = "NEVER mapped in window  [no own events before fault]"
+            else:
+                dists = [x[2] for x in v]
+                txt = "NEVER mapped in window  [nearest %s pages 0x%x-0x%x, %d..%d pages from it]" % (
+                    e[1], e[4], e[5], min(dists), max(dists))
+            out.append("  %3d page(s) 0x%x..0x%x: %s" % (len(v), v[0][0], v[-1][0], txt))
+    if no_pid:
+        out.append("%d fault record(s) without process info skipped" % no_pid)
+    if any_verdict:
+        out.append("")
+        out.append("interpretation hints:")
+        out.append("  UNMAPPED before fault  -> GPU still used a buffer after it was unmapped (lifetime / use-after-free).")
+        out.append("  NEVER mapped           -> address came from a stale or garbage descriptor (cache-coherency class,")
+        out.append("                            like mesa !44933), or the mapping is older than the trace window.")
+        out.append("  still MAPPED           -> PTEs invalid although mapped (eviction/PTE update issue, or hardware).")
+    return out
 
 
 def analyze(d):
@@ -511,6 +588,9 @@ def analyze(d):
     if os.path.exists(os.path.join(d, "meta.json")):
         meta = json.load(open(os.path.join(d, "meta.json")))
         P("kernel: %s" % meta.get("kernel"))
+        tc = meta.get("trace_clock", "")
+        if tc and "[local]" not in tc:
+            P("WARNING: trace_clock is %r, not [local]: fault/trace timestamps are not comparable" % tc)
         for p in meta.get("pkgs", []):
             P("  " + p)
     P("")
@@ -529,10 +609,11 @@ def analyze(d):
                                                               t.get("process"), t.get("thread")))
     for r in ev["resets"]:
         P("reset:   [%0.3f] %s" % (r["ts"], r["what"]))
-    addrs = sorted({f["addr"] for f in faults if "addr" in f})
-    if addrs:
-        P("fault pages: %d, range 0x%x .. 0x%x (span %d KiB)" % (
-            len(addrs), addrs[0], addrs[-1], (addrs[-1] - addrs[0]) // 1024 + 4))
+    # Fault VA ranges per process (each process has its own VM; a cross-process span is meaningless).
+    for pid in sorted({f["pid"] for f in faults if "addr" in f and f.get("pid")}):
+        addrs = sorted({f["addr"] for f in faults if "addr" in f and f.get("pid") == pid})
+        P("fault pages pid %d: %d, range 0x%x .. 0x%x (span %d KiB)" % (
+            pid, len(addrs), addrs[0], addrs[-1], (addrs[-1] - addrs[0]) // 1024 + 4))
 
     # nodcc / env state
     fp = os.path.join(d, "faulting_process.json")
@@ -556,44 +637,8 @@ def analyze(d):
     P("ftrace window: %s .. %s  events: %s" % (
         "%.3f" % t_first if t_first else "-", "%.3f" % t_last if t_last else "-",
         ", ".join("%s=%d" % kv for kv in sorted(stats.items())) or "none"))
-    # Each process has its own GPU VM: only the faulting process's own map/unmap events matter.
-    pids = {f.get("pid") for f in faults if f.get("pid")}
-    own_maps = [m for m in maps if m[2] in pids]
-    P("map/unmap/update events of faulting process in window: %d" % len(own_maps))
-    if addrs and own_maps:
-        fault_ts = min(f["ts"] for f in faults)
-        verdicts = {}
-        for a in addrs:
-            page = (a >> 12) & HOLE_MASK_PAGES
-            hits = [m for m in own_maps if m[4] <= page <= m[5]]
-            if not hits:
-                near = min(own_maps, key=lambda m: min(abs(page - m[4]), abs(page - m[5])))
-                dist = min(abs(page - near[4]), abs(page - near[5]))
-                key = ("NEVER mapped in window", "nearest %s pages 0x%x-0x%x" % (near[1], near[4], near[5]))
-                verdicts.setdefault(key, []).append((a, dist))
-            else:
-                lastev = sorted(hits)[-1]
-                if lastev[1] == "amdgpu_vm_bo_unmap":
-                    key = ("UNMAPPED %.3fs before fault" % (fault_ts - lastev[0]),
-                           "bo=%s pages 0x%x-0x%x" % (lastev[6], lastev[4], lastev[5]))
-                else:
-                    key = ("still MAPPED at fault", "last %s %.3fs before, pages 0x%x-0x%x" % (
-                        lastev[1], fault_ts - lastev[0], lastev[4], lastev[5]))
-                verdicts.setdefault(key, []).append((a, None))
-        P("address correlation (faulting process VM only):")
-        for (cat, detail), v in sorted(verdicts.items()):
-            dists = [x[1] for x in v if x[1] is not None]
-            extra = ", %d..%d pages from it" % (min(dists), max(dists)) if dists else ""
-            P("  %3d page(s): %s  [%s%s]" % (len(v), cat, detail, extra))
-        P("")
-        P("interpretation hints:")
-        P("  UNMAPPED before fault  -> GPU still used a buffer after it was unmapped (lifetime / use-after-free).")
-        P("  NEVER mapped           -> address came from a stale or garbage descriptor (cache-coherency class,")
-        P("                            like mesa !44933), or the mapping is older than the trace window.")
-        P("  still MAPPED           -> PTEs invalid although mapped (eviction/PTE update issue, or hardware).")
-    elif addrs:
-        P("no map/unmap events of the faulting process in trace -> mapping is older than the window,")
-        P("or tracepoints missing (check trace_events in meta.json). Consider a larger PROBE_TRACE_KB.")
+    for l in correlate(faults, maps):
+        P(l)
     P("")
     P("devcoredump: %s" % ("saved" if os.path.exists(os.path.join(d, "devcoredump.txt")) else "NOT captured"))
     wr(os.path.join(d, "summary.txt"), "\n".join(lines) + "\n")

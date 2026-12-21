@@ -4,7 +4,7 @@ Status: `todo` · `doing` · `blocked` · `done`. Owner: agent name or `user`.
 
 | ID | Task | Owner | Status | Deliverable / result |
 |---|---|---|---|---|
-| T-01 | Probe: finish + test analyzer address correlation (per-process VM filter, grouped verdicts) | claude | doing | Analyzer edited 15:18, **not re-tested yet**. Test only against synthetic data in `scratch/`. |
+| T-01 | Probe: finish + test analyzer address correlation (per-process VM filter, grouped verdicts) | claude | done | Fixed: per-process VM correlation, pre-fault events only, timeout `Process information:` parse, per-process span, ts-sorted trace, trace_clock check. `probe/test_analyzer.py` (synthetic, 26 checks) passes. |
 | T-02 | Probe: systemd unit + install/uninstall scripts (staged in `probe/`, not installed) | claude | doing | `probe/amdgpu-probe.service`, `probe/install.sh`, `probe/uninstall.sh` |
 | T-03 | Probe: user installs with sudo, verify service running, ftrace events enabled | user | blocked (T-01, T-02) | `docs/changes.md` entry |
 | T-04 | Collect ≥1 incident with probe; commit `summary.txt` to `incidents/` | user + any | blocked (T-03) | `incidents/<stamp>/summary.txt` |
