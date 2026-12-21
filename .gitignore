@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+scratch/
+# Raw incident captures can be large and contain process info; commit summaries only.
+incidents/*/ftrace.txt
+incidents/*/devcoredump.txt
+incidents/*/journal.txt
+incidents/*/debugfs/

@@ -1,0 +1,17 @@
+# Task board
+
+Status: `todo` · `doing` · `blocked` · `done`. Owner: agent name or `user`.
+
+| ID | Task | Owner | Status | Deliverable / result |
+|---|---|---|---|---|
+| T-01 | Probe: finish + test analyzer address correlation (per-process VM filter, grouped verdicts) | — | todo | Analyzer edited 15:18, **not re-tested yet**. Test only against synthetic data in `scratch/`. |
+| T-02 | Probe: systemd unit + install/uninstall scripts (staged in `probe/`, not installed) | — | todo | `probe/amdgpu-probe.service`, `probe/install.sh`, `probe/uninstall.sh` |
+| T-03 | Probe: user installs with sudo, verify service running, ftrace events enabled | user | blocked (T-01, T-02) | `docs/changes.md` entry |
+| T-04 | Collect ≥1 incident with probe; commit `summary.txt` to `incidents/` | user + any | blocked (T-03) | `incidents/<stamp>/summary.txt` |
+| T-05 | Decode incident: map fault VA to map/unmap trace + devcoredump ring/IB | — | blocked (T-04) | findings update |
+| T-06 | Source review: radeonsi descriptor upload / IB-start cache invalidation on gfx10.3 dGPU in 26.3.2 vs main (what !44933, !46007 cover; gaps for gfx_0.1.0 high-prio queue) | — | todo | `docs/source-review.md` |
+| T-07 | Source review: kernel gmc_v10 fault decode + ring reset / guilty-context path (6.18, 7.3) | — | todo | `docs/kernel-review.md` |
+| T-08 | Upstream watch: re-check mesa #16642, #16584, drm/amd #5761, #6066 for fixes/workarounds | — | todo | `docs/upstream.md` update |
+| T-09 | nodcc A/B: record fault counts with `AMD_DEBUG=nodcc` active (started 2026-12-21 ~14:40) | user | doing | fault count/day in findings |
+| T-10 | Proposal: build Mesa main (mesa-git) side by side, as requested by Mesa dev in #16973 | — | todo | proposal in `docs/changes.md` (needs approval) |
+| T-11 | Upstream report: comment on mesa #16642 with 26.3.2 + dGPU evidence and devcoredump | — | blocked (T-05) | draft in `docs/report-draft.md`, user posts |
