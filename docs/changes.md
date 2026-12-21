@@ -14,6 +14,30 @@ Every applied or proposed change, with rollback. Proposals need user approval be
 
 ## Proposed
 
-### P-01 amdgpu-probe system service (T-02/T-03)
-Not written yet. Will install `probe/amdgpu-probe.py` to `/usr/local/lib/amdgpu-probe/`,
-a unit in `/etc/systemd/system/`, output in `/var/lib/amdgpu-probe/`. Rollback via `probe/uninstall.sh`.
+### P-01 amdgpu-probe system service (T-02/T-03) — staged, awaiting approval
+Files (from `probe/`, tested offline only): `amdgpu-probe.py`, `amdgpu-probe.service`, `install.sh`, `uninstall.sh`.
+
+What it changes on the system:
+- `/usr/local/lib/amdgpu-probe/amdgpu-probe.py` (+ `README`)
+- `/etc/systemd/system/amdgpu-probe.service` (enabled, `WantedBy=multi-user.target`)
+- `/etc/default/amdgpu-probe` (`PROBE_PCI`, `PROBE_TRACE_KB`, `PROBE_GROUP`)
+- `/var/lib/amdgpu-probe/` output (systemd `StateDirectory`, group-readable by `PROBE_GROUP`)
+- While running: ftrace instance `/sys/kernel/tracing/instances/amdgpu_probe` (4 MiB/CPU,
+  amdgpu VM/BO/CS tracepoints). Global trace buffer is untouched. Removed on stop.
+- On incident: reads debugfs files in `DEBUGFS_SAFE` only (never `amdgpu_gpu_recover` / `amdgpu_evict_*`),
+  copies devcoredump and writes `1` to its `data` to free it.
+
+Apply:
+```
+cd ~/src/gpu-debug && sudo probe/install.sh            # options: --group G --pci 0000:03:00.0 --trace-kb 4096 --no-start
+```
+Verify (T-03): the script prints `systemctl status` and the enabled tracepoints; also
+```
+systemctl is-active amdgpu-probe; journalctl -u amdgpu-probe -b --no-pager | tail
+```
+Expect `ftrace instance ready, events: amdgpu/amdgpu_vm_bo_map, ...` and `trace_clock` showing `[local]`.
+
+Rollback:
+```
+sudo probe/uninstall.sh            # keeps /var/lib/amdgpu-probe; add --purge to delete captures
+```

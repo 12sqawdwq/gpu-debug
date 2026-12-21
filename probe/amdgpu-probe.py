@@ -26,6 +26,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -434,6 +435,9 @@ def kmsg_records(fd):
 def daemon():
     if os.geteuid() != 0:
         sys.exit("must run as root")
+    # systemctl stop sends SIGTERM; turn it into SystemExit so the finally: teardown runs
+    # (otherwise the ftrace instance and its events stay enabled).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     os.makedirs(OUT_ROOT, exist_ok=True)
     fix_perms(OUT_ROOT)
     tracer = Tracer()
