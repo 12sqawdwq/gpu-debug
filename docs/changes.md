@@ -12,9 +12,17 @@ Every applied or proposed change, with rollback. Proposals need user approval be
 - Status: verified missing after first reboot (Hyprland via start-hyprland); `.zprofile` fix added,
   **needs re-verify after next login**.
 
+### C-02 (2026-12-21 15:42) amdgpu-probe system service (from P-01, approved by user)
+- Installed via `pkexec probe/install.sh --group <user group>` (polkit prompt, password entered by user),
+  from commit c26622a.
+- Verified: `amdgpu-probe.service` active + enabled, NRestarts=0, ~9 MiB RSS; all 9 tracepoints enabled
+  in instance `amdgpu_probe`, `tracing_on=1`, `trace_clock` = `[local]`;
+  `/var/lib/amdgpu-probe` 0750 root:<user group>.
+- Rollback: `sudo probe/uninstall.sh` (keeps captures; `--purge` deletes them).
+
 ## Proposed
 
-### P-01 amdgpu-probe system service (T-02/T-03) — staged, awaiting approval
+### P-01 amdgpu-probe system service (T-02/T-03) — APPLIED as C-02
 Files (from `probe/`, tested offline only): `amdgpu-probe.py`, `amdgpu-probe.service`, `install.sh`, `uninstall.sh`.
 
 What it changes on the system:
